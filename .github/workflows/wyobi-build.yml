@@ -1,4 +1,7 @@
-# Builds this fork's Linux server build and attaches it to a GitHub release of the fork.
+# Builds this fork's Linux server build and its macOS (Apple silicon) build, and attaches them to a
+# GitHub release of the fork, with one Node package that carries both libraries: the binding loads
+# native/librustyprint_ffi.so on Linux and native/librustyprint_ffi.dylib on macOS, so a server and
+# a developer's Mac install the same package from the same URL.
 # Publishes nothing anywhere else: no container image, no npm, no gems, no NuGet.
 #
 # Runs for a tag of the fork (v1.2.0-wyobi.12), which is built from the workflow file in the
@@ -117,3 +120,118 @@ jobs:
               --title "$GITHUB_REF_NAME" --notes "Server build of this fork, from commit $GITHUB_SHA."
           fi
           gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --clobber dist/*.tar.gz dist/*.sha256
+
+  macos:
+    name: macOS arm64
+    runs-on: macos-15
+    timeout-minutes: 45
+    env:
+      TARGET: aarch64-apple-darwin
+      MACOSX_DEPLOYMENT_TARGET: "13.0"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          targets: ${{ env.TARGET }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: wyobi-${{ env.TARGET }}
+      - name: Build
+        run: cargo build --release --locked -p rustyprint-cli -p rustyprint-ffi --target "$TARGET"
+      - name: Try the program
+        run: |
+          bin="target/$TARGET/release/rustyprint"
+          "$bin" --version
+          echo '<h1>Hello</h1>' | "$bin" - -o hello.pdf
+          head -c 5 hello.pdf | grep -q '%PDF-'
+      - name: Try the native library
+        run: |
+          lib="target/$TARGET/release"
+          ffi=crates/rustyprint-ffi
+          cc -std=c99 -I "$ffi/include" "$ffi/tests/smoke.c" -L "$lib" -lrustyprint_ffi -Wl,-rpath,"$PWD/$lib" -o smoke
+          ./smoke
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - name: Try the Node binding
+        working-directory: bindings/node
+        env:
+          RUSTYPRINT_LIBRARY: ${{ github.workspace }}/target/aarch64-apple-darwin/release/librustyprint_ffi.dylib
+        run: |
+          npm ci
+          npm test
+      - name: Package
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          if [ "$GITHUB_REF_TYPE" != tag ]; then version="$(git rev-parse --short HEAD)"; fi
+          release="target/$TARGET/release"
+          native="rustyprint-native-$version-$TARGET"
+          program="rustyprint-$version-$TARGET"
+          mkdir -p "dist/$native/include" "dist/$program" dist/lib
+          cp crates/rustyprint-ffi/README.md LICENSE-MIT LICENSE-APACHE fonts/OFL.txt "dist/$native/"
+          cp crates/rustyprint-ffi/include/rustyprint.h "dist/$native/include/"
+          cp "$release/librustyprint_ffi.dylib" "dist/$native/"
+          cp README.md LICENSE-MIT LICENSE-APACHE fonts/OFL.txt "$release/rustyprint" "dist/$program/"
+          cp "$release/librustyprint_ffi.dylib" dist/lib/
+          cd dist
+          for name in "$native" "$program"; do
+            tar -czf "$name.tar.gz" "$name"
+            shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256"
+            cat "$name.tar.gz.sha256"
+          done
+      - uses: actions/upload-artifact@v7
+        with:
+          name: wyobi-build-macos-arm64
+          path: |
+            dist/*.tar.gz
+            dist/*.sha256
+            dist/lib/librustyprint_ffi.dylib
+          if-no-files-found: error
+
+  # One Node package for Linux x64 and macOS arm64: the Linux package with the macOS library added.
+  node:
+    name: Node package (Linux x64 and macOS arm64)
+    needs: [build, macos]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          name: wyobi-build-linux-x64
+          path: linux
+      - uses: actions/download-artifact@v7
+        with:
+          name: wyobi-build-macos-arm64
+          path: macos
+      - name: Package
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          if [ "$GITHUB_REF_TYPE" != tag ]; then version="$(echo "$GITHUB_SHA" | cut -c1-7)"; fi
+          linux="rustyprint-node-$version-linux-x64"
+          both="rustyprint-node-$version-linux-x64-darwin-arm64"
+          mkdir -p dist
+          tar -xzf "linux/$linux.tar.gz" -C dist
+          mv "dist/$linux" "dist/$both"
+          cp macos/lib/librustyprint_ffi.dylib "dist/$both/native/"
+          test -f "dist/$both/native/librustyprint_ffi.so"
+          test -f "dist/$both/native/librustyprint_ffi.dylib"
+          cp macos/*.tar.gz macos/*.sha256 dist/
+          cd dist
+          tar -czf "$both.tar.gz" "$both"
+          sha256sum "$both.tar.gz" > "$both.tar.gz.sha256"
+          cat "$both.tar.gz.sha256"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: wyobi-build-node-linux-x64-darwin-arm64
+          path: |
+            dist/*.tar.gz
+            dist/*.sha256
+          if-no-files-found: error
+      - name: Attach to the release of this tag
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --clobber dist/*.tar.gz dist/*.sha256
